@@ -3,14 +3,17 @@
 # stop.bash - stop the swarm stack started by sim.launch.py or real.launch.py
 #
 #   ./stop.bash            auto-detect platform (SWARM_REAL_HW=1 -> real, else sim)
-#   ./stop.bash --sim      force sim mode   (Gazebo, SITL, MAVROS, bridges, TFs)
-#   ./stop.bash --real     force real mode  (MAVROS, TFs only)
+#   ./stop.bash --sim      force sim mode   (Gazebo, SITL, MAVROS, bridges, TFs, rc_inject)
+#   ./stop.bash --real     force real mode  (MAVROS, TFs, zenoh bridge)
 #   ./stop.bash --force    skip the "is any drone armed?" safety check
+#
+# Also stops every script in mission/ and mission/decentralised/ (in sim, rc_inject.py too).
+# Missions get Ctrl+C (SIGINT) FIRST and up to 60 s to land, while MAVROS is still running;
+# only then is everything else stopped.
 #
 # Safety: refuses to stop anything while a drone reports armed. On a real drone,
 # killing MAVROS mid-flight leaves the FCU holding its last GUIDED target with no
 # script and no companion link. In sim, killing SITL freezes the drones mid-air.
-# Mission scripts (circle_swarm.py, ...) are not touched; stop them with Ctrl+C.
 # =============================================================================
 
 MODE=""
@@ -20,7 +23,7 @@ for arg in "$@"; do
         --sim)   MODE="sim" ;;
         --real)  MODE="real" ;;
         --force) FORCE=1 ;;
-        -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
         *) echo "Unknown option: $arg (see --help)"; exit 2 ;;
     esac
 done
@@ -28,9 +31,14 @@ if [ -z "$MODE" ]; then
     if [ "${SWARM_REAL_HW:-0}" = "1" ]; then MODE="real"; else MODE="sim"; fi
 fi
 
+# Scripts that fly drones (add new missions here), and tools that only listen.
+# Matched only as "python3 [path/]name.py", so an editor with the file open is left alone.
+PY='python[0-9.]*( -[^ ]+)* ([^ ]*/)?'
+MISSIONS="$PY(takeoff_land|rectangle|explore_agent|boilerplate|boilerplate_gps|boilerplate_auto|square|teleop|circle_swarm|frontier_explore)\.py"
+TOOLS="$PY(peer_monitor|override_check|swarm_dashboard)\.py"
 # Processes started by each platform's launch file
-COMMON='ros2 launch swarm|mavros_node|ros2 launch mavros|static_transform_publisher'
-SIM_ONLY='sim_vehicle|arducopter|mavproxy|gz sim|ruby.*gz|parameter_bridge|ros_gz_sim|ros_gz_bridge'
+COMMON="ros2 launch swarm|mavros_node|ros2 launch mavros|static_transform_publisher|zenoh-bridge-ros2dds|$MISSIONS|$TOOLS"
+SIM_ONLY='sim_vehicle|arducopter|mavproxy|gz sim|ruby.*gz|parameter_bridge|ros_gz_sim|ros_gz_bridge|rc_inject\.py'
 if [ "$MODE" = "sim" ]; then PATTERN="$COMMON|$SIM_ONLY"; else PATTERN="$COMMON"; fi
 
 echo "[stop] Platform: $MODE"
@@ -99,8 +107,16 @@ stop_with() {   # $1 = signal, $2 = seconds to wait for exit
     return 1
 }
 
+ALL="$PATTERN"
+PATTERN="$MISSIONS"
+if running; then
+    echo "[stop] Stopping mission scripts (up to 60 s to land)..."
+    stop_with INT 60 || echo "[stop] Warning: a mission script did not exit in time."
+fi
+PATTERN="$ALL"
+
 echo "[stop] Stopping..."
-stop_with INT 5 || stop_with TERM 3 || stop_with KILL 2
+running && { stop_with INT 5 || stop_with TERM 3 || stop_with KILL 2; }
 
 ros2 daemon stop >/dev/null 2>&1   # clear stale ROS discovery info (harmless if absent)
 

@@ -8,7 +8,7 @@ on the grid that keeps clear of walls and of each other, and fly it. When no rea
 is left, the map is saved and all drones land.
 
   ros2 launch swarm sim.launch.py world:=maze num_drones:=3 y_spacing:=1.0
-  rviz2 -d explore.rviz --ros-args -p use_sim_time:=true
+  rviz2 --ros-args -p use_sim_time:=true
   python3 frontier_explore.py --num-drones 3
 
 Published for RViz (frame "map"):

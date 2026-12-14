@@ -1,4 +1,7 @@
+import json
 import os
+import shutil
+
 import yaml
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
@@ -6,6 +9,7 @@ from launch.actions import (
     DeclareLaunchArgument,
     ExecuteProcess,
     IncludeLaunchDescription,
+    LogInfo,
     OpaqueFunction,
     SetEnvironmentVariable,
 )
@@ -21,6 +25,13 @@ WORLD_ALIASES = {
     'artemis_world': 'artemis_world.sdf',
 }
 
+# isolated:=true -> every drone gets its own ROS domain, like its own Raspberry Pi.
+DOMAIN_BASE = 10          # drone i lives in ROS_DOMAIN_ID 10 + i
+BRIDGE_PORT_BASE = 7447   # drone i's zenoh bridge listens on 7447 + i
+GROUND_PORT = 7446        # the "laptop" bridge (dashboard side)
+BRIDGE_EXE = 'zenoh-bridge-ros2dds'
+SIM_LAYOUT_FILE = '/tmp/swarm_sim_layout.json'   # read by drone_api_new.run_mission() to place each drone
+
 
 def resolve_spacing(context, config_path: str) -> float:
     cli_val = LaunchConfiguration('y_spacing').perform(context).strip()
@@ -31,6 +42,23 @@ def resolve_spacing(context, config_path: str) -> float:
             cfg = yaml.safe_load(f) or {}
             return float(cfg.get('swarm', {}).get('y_spacing', 2.0))
     return 2.0
+
+
+def sim_bridge(name: str, domain: int, listen_port: int, dial_ports: list) -> ExecuteProcess:
+    """A zenoh bridge for one simulated machine: same shape as on the real Pis, but on 127.0.0.1."""
+    conf = {
+        'mode': 'router',
+        'listen': {'endpoints': [f'tcp/127.0.0.1:{listen_port}']},
+        'connect': {'endpoints': [f'tcp/127.0.0.1:{p}' for p in dial_ports]},
+        'scouting': {'multicast': {'enabled': False}},
+        'plugins': {'ros2dds': {'domain': domain,
+                                'allow': {'publishers': ['/swarm/.*'], 'subscribers': ['/swarm/.*']}}},
+    }
+    path = f'/tmp/swarm_sim_bridge_{name}.json5'
+    with open(path, 'w') as f:
+        json.dump(conf, f, indent=2)
+    return ExecuteProcess(cmd=[BRIDGE_EXE, '-c', path], output='screen',
+                          additional_env={'ROS_DOMAIN_ID': str(domain)})
 
 
 def launch_setup(context, *args, **kwargs):
@@ -48,6 +76,18 @@ def launch_setup(context, *args, **kwargs):
         raw_world, raw_world if raw_world.endswith('.sdf') else f'{raw_world}.sdf'
     )
     world_path = os.path.join(worlds_dir, world_file)
+
+    isolated = LaunchConfiguration('isolated').perform(context).strip().lower() == 'true'
+    num_drones = int(LaunchConfiguration('num_drones').perform(context))
+    if isolated and shutil.which(BRIDGE_EXE) is None:
+        raise RuntimeError(f'isolated:=true needs {BRIDGE_EXE} (see docs/setup_and_launch.md, section 2.3)')
+    ground_domain = int(os.environ.get('ROS_DOMAIN_ID', '0') or 0)
+    if isolated and DOMAIN_BASE <= ground_domain < DOMAIN_BASE + num_drones:
+        raise RuntimeError(f'this terminal uses ROS_DOMAIN_ID={ground_domain}, which a drone needs; use 0')
+
+    def env_for(i):
+        """Extra environment that puts a process into drone i's own ROS graph (isolated mode only)."""
+        return {'ROS_DOMAIN_ID': str(DOMAIN_BASE + i)} if isolated else {}
 
     gz_sim = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
@@ -72,10 +112,13 @@ def launch_setup(context, *args, **kwargs):
         parameters=[{'use_sim_time': True}],
     )
 
-    entities = [gz_sim, clock_bridge, world_to_map_tf]
+    entities = [gz_sim, clock_bridge, world_to_map_tf]   # in this terminal's domain (the "laptop" side)
 
-    num_drones = int(LaunchConfiguration('num_drones').perform(context))
     spacing = resolve_spacing(context, config_path)
+    # Record the layout really spawned: the mission scripts read it, so their world frame always
+    # matches Gazebo (a wrong spacing shifts one drone's scans and doubles every wall in the map).
+    with open(SIM_LAYOUT_FILE, 'w') as f:
+        json.dump({'y_spacing': spacing, 'num_drones': num_drones}, f)
     sitl_bin = os.path.join(home_dir, 'ardupilot_ws', 'src', 'ardupilot', 'build', 'sitl', 'bin', 'arducopter')
     has_sitl_bin = os.path.exists(sitl_bin)
 
@@ -116,6 +159,7 @@ def launch_setup(context, *args, **kwargs):
                     f'tgt_system:={sysid}',  # must match the SITL --sysid above
                 ],
                 output='screen',
+                additional_env=env_for(i),
             )
         )
 
@@ -126,6 +170,7 @@ def launch_setup(context, *args, **kwargs):
                 name=f'{drone_name}_lidar_bridge',
                 arguments=[f'/{drone_name}/scan@sensor_msgs/msg/LaserScan[gz.msgs.LaserScan'],
                 output='screen',
+                additional_env=env_for(i),
             )
         )
         entities.append(
@@ -135,8 +180,42 @@ def launch_setup(context, *args, **kwargs):
                 name=f'{drone_name}_base_to_lidar_tf',
                 arguments=['0', '0', '0.08', '0', '0', '0', f'{drone_name}/base_link', f'{drone_name}/lidar_link'],
                 parameters=[{'use_sim_time': True}],
+                additional_env=env_for(i),
             )
         )
+
+        if isolated:
+            # Everything a real Pi has on its own: sim clock, map frame, and a bridge to the others.
+            entities.append(Node(
+                package='ros_gz_bridge',
+                executable='parameter_bridge',
+                name=f'{drone_name}_clock_bridge',
+                arguments=['/clock@rosgraph_msgs/msg/Clock[gz.msgs.Clock'],
+                output='screen',
+                additional_env=env_for(i),
+            ))
+            entities.append(Node(
+                package='tf2_ros',
+                executable='static_transform_publisher',
+                name=f'{drone_name}_world_to_map_tf',
+                arguments=['0', '0', '0', '0', '0', '0', 'world', 'map'],
+                parameters=[{'use_sim_time': True}],
+                additional_env=env_for(i),
+            ))
+            others = [BRIDGE_PORT_BASE + j for j in range(num_drones) if j != i]
+            entities.append(sim_bridge(drone_name, DOMAIN_BASE + i, BRIDGE_PORT_BASE + i, others))
+
+    if isolated:
+        drone_ports = [BRIDGE_PORT_BASE + j for j in range(num_drones)]
+        entities.append(sim_bridge('ground', ground_domain, GROUND_PORT, drone_ports))
+        lines = [f'[swarm] ISOLATED sim: each drone has its own ROS domain, linked only through zenoh bridges '
+                 f'(/swarm/* only). This terminal (domain {ground_domain}) is the "laptop".',
+                 '[swarm] start each mission in its drone\'s domain, e.g.:']
+        lines += [f'          ROS_DOMAIN_ID={DOMAIN_BASE + i} python3 takeoff_land.py --id {i} --num-drones {num_drones}'
+                  for i in range(num_drones)]
+        lines.append(f'[swarm] dashboard (any terminal in domain {ground_domain}): '
+                     f'python3 swarm_dashboard.py --num-drones {num_drones}')
+        entities.append(LogInfo(msg='\n'.join(lines)))
 
     return entities
 
@@ -154,6 +233,8 @@ def generate_launch_description():
         DeclareLaunchArgument('world', default_value='normal', description='World: "normal" or "maze"'),
         DeclareLaunchArgument('num_drones', default_value='1', description='Number of drones along Y-axis'),
         DeclareLaunchArgument('y_spacing', default_value='', description='Meters between drones along Y-axis'),
+        DeclareLaunchArgument('isolated', default_value='false',
+                              description='true: one ROS domain per drone + zenoh bridges, like separate Pis'),
         SetEnvironmentVariable(name='GZ_SIM_RESOURCE_PATH', value=gz_path),
         OpaqueFunction(function=launch_setup),
     ])

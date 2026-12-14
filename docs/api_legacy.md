@@ -1,6 +1,23 @@
-# Drone API Guide
+# Older API: `drone_api.py`
 
-A simple, complete reference for controlling a drone with `swarm/drone_api.py` (ROS 2 + MAVROS + ArduPilot).
+> **For new scripts use the current API: [api.md](api.md).** This one is kept for the scripts in [`mission/`](../mission/README.md), where one script controls every drone.
+
+## Contents
+
+- [1. Overview](#1-overview)
+- [2. Quick start](#2-quick-start)
+- [3. Coordinate frames and units](#3-coordinate-frames-and-units)
+- [4. The Swarm class](#4-the-swarm-class)
+- [5. The Drone class](#5-the-drone-class)
+- [6. Connecting](#6-connecting)
+- [7. Flight control](#7-flight-control)
+- [8. Reading sensor data & 3D point clouds](#8-reading-sensor-data--3d-point-clouds)
+- [9. Manual Override Safety Watchdog](#9-manual-override-safety-watchdog)
+- [10. Ready-to-use recipes](#10-ready-to-use-recipes)
+- [11. Helper functions](#11-helper-functions)
+- [12. Cheat sheet](#12-cheat-sheet)
+- [13. Troubleshooting](#13-troubleshooting)
+- [14. Good practice](#14-good-practice)
 
 ---
 
@@ -60,7 +77,8 @@ Always wrap your mission in `try / except ManualOverride / finally` so pilot tak
 | Angles `roll, pitch, yaw` | **radians** (unless `deg=True`) | Yaw 0 = East (+x), positive = counter-clockwise. |
 | `goto` / `move_to` yaw argument | **radians** | Same convention as above. |
 | LiDAR angles in `min_dist` | **degrees** | 0 = straight ahead of the drone, positive = to the left. |
-| Altitude | metres | Relative to the takeoff point (local z). |
+| `takeoff(alt)` | metres | Height above the takeoff point. |
+| `z` in `goto` / `move_to` | metres | Local z, which may not read exactly 0 on the ground. For a height above takeoff, use `drone.home[2] + height`. |
 
 **Local vs world vs body position.**
 * **Local frame:** Each drone's position is relative to its own start point. **Commands (`goto`, `move_to`) always use local coordinates.**
@@ -88,7 +106,7 @@ Swarm(names=("drone0",), spacing=2.0, mapping=True, sim_time=None, **drone_kwarg
 | `swarm["drone0"]` | Returns that `Drone` object. |
 | `swarm.drones` | Dict of `name -> Drone`. |
 | `swarm.connect_all()` | Calls `connect()` on every drone, one after another. |
-| `swarm.takeoff_all(alt=1.0)` | Takes off all drones **in parallel** and waits for all. Re-raises `ManualOverride` if any drone is overridden. |
+| `swarm.takeoff_all(alt=1.0)` | Takes off all drones **in parallel** and waits for all. Re-raises `ManualOverride` if any drone is overridden. It does **not** report a failed takeoff; `takeoff_all()` in `mission_utils.py` does. |
 | `swarm.land_all()` | Lands all drones in parallel and waits for all. Re-raises `ManualOverride` if any drone is overridden. |
 | `swarm.check_overrides()` | Raises `ManualOverride` if any drone in the swarm has been overridden. |
 | `swarm.close()` | Stops the executor, destroys nodes, shuts down ROS 2. Call it last. |
@@ -115,6 +133,7 @@ Drone(
     only_when_armed=True,
     exit_on_override=False,
     on_override=None,
+    service_timeout=10.0,
 )
 ```
 
@@ -175,33 +194,33 @@ Common ArduCopter mode names: `GUIDED` (required for API control), `LOITER`, `PO
 ### 7.2 Takeoff
 
 ```python
-drone.takeoff(alt=1.0, wait=True, tol=0.35) -> bool
+drone.takeoff(alt=1.0, wait=True, tol=0.35, ready_timeout=180.0, climb_timeout=30.0) -> bool
 ```
 
 What it does, in order:
 
 1. Checks `check_override()` and sets stream rate to 20 Hz.
-2. Retries `set_mode("GUIDED")` every second until it succeeds.
+2. Retries GUIDED until the flight controller confirms it, then records the ground position in `drone.home`.
 3. Arms the external flight-mode watchdog (`_FlightMode_ready = True`).
-4. Retries `arm()` every 1.5 s until it succeeds (checking `check_override()` on each attempt).
-5. Sends the takeoff command for `alt` metres.
-6. If `wait=True`, polls the height until it is within `tol` metres of `alt`, for up to **25 seconds**.
+4. Retries `arm()` every 1.5 s until it succeeds. Steps 2 and 4 together give up after `ready_timeout` seconds.
+5. Sends the takeoff command for `alt` metres above the takeoff point.
+6. If `wait=True`, waits until the height is within `tol` metres of `alt`, for up to `climb_timeout` seconds.
 
 | Argument | Default | Meaning |
 | --- | --- | --- |
-| `alt` | `1.0` | Target height in metres. |
+| `alt` | `1.0` | Target height above the takeoff point, in metres. |
 | `wait` | `True` | Block until the target height is reached. |
 | `tol` | `0.35` | Acceptable height error in metres. |
 
-**Returns** `False` if the takeoff command is rejected. Otherwise `True`.
+**Returns** `True` once the height is reached (or, with `wait=False`, once the command is accepted). `False` if GUIDED or arming timed out, the command was rejected, or the height was not reached. **Always check it.**
 
 ### 7.3 Landing
 
 ```python
-drone.land(wait=True) -> bool
+drone.land(wait=True, timeout=90.0) -> bool
 ```
 
-Checks `check_override()`, whitelists `LAND` mode, sends the land command, and if `wait=True`, blocks until the height drops to 0.2 m or less (aborting the wait immediately if a pilot triggers manual override mid-descent).
+Checks `check_override()`, whitelists `LAND` mode, sends the land command, and if `wait=True`, blocks until the flight controller disarms. It returns `False` if the command is rejected or the drone is still armed after `timeout` seconds. A pilot override during the descent raises `ManualOverride`.
 
 ### 7.4 Moving: `goto`, `step_body`, and `move_to`
 
@@ -489,14 +508,7 @@ finally:
 
 ## 13. Troubleshooting
 
-| Symptom | Likely cause and fix |
-| --- | --- |
-| Script hangs at `connect()` | MAVROS is not running, or the namespace differs. Check `ros2 service list \| grep arming`. |
-| `Waiting for EKF pre-arm checks...` forever | FCU not ready: GPS or EKF not initialised. Wait ~15 s after launching SITL or restart the sim if processes are stale. |
-| RViz shows TF error or no `/drone0/cloud` | On real hardware, ensure `export SWARM_REAL_HW=1` is set so `use_sim_time` is `False`. In RViz, set Fixed Frame to `map`. |
-| `min_dist` returns `inf` | No scan yet (check `ros2 topic hz /drone0/scan`), or no obstacle within range inside that angle window. |
-| Drone sinks in SITL after testing `/rc/override` | When `/rc/override` stops publishing, SITL defaults Channel 3 (throttle) back to `1000` PWM after 3 s. Keep publishing `1500` on Channel 3 during SITL `LOITER` tests. |
-| False manual override trigger on takeoff | Make sure your physical RC transmitter sticks are centered before starting the script, or call `d.reset_rc_baseline()` before arming. |
+See [setup_and_launch.md](setup_and_launch.md#7-troubleshooting). Specific to this API: if an override triggers at takeoff although the pilot did nothing, centre the sticks before starting the script, or call `d.reset_rc_baseline()` before arming.
 
 ---
 
@@ -504,6 +516,6 @@ finally:
 
 - Always wrap missions in `try / except ManualOverride / finally: swarm.close()`.
 - Use `drone.wait(sec)` instead of `time.sleep(sec)` so manual override triggers are caught immediately during pauses.
-- Keep altitude below your maze wall height (`alt=1.0` to `1.2` m for 2 m walls) so the LiDAR sees the walls cleanly.
+- Keep altitude below your maze wall height (`alt=1.0` to `1.2` m for the maze's 1.48 m walls) so the LiDAR sees the walls cleanly.
 - Combine `drone.is_box_clear()` (persistent 3D memory) with `drone.min_dist()` (instantaneous 2D scan) for obstacle avoidance.
 - Before relaunching the simulator, make sure no old `arducopter`, `gz`, or `mavros` processes are still running.
