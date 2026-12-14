@@ -20,7 +20,13 @@ echo "This Pi (drone$ID)"
 (( $(cat /sys/class/net/lo/flags) & 0x1000 )) && ok "loopback multicast on" || bad "loopback multicast is off" "run setup_network.sh with sudo"
 VER=$(zenoh-bridge-ros2dds --version 2>/dev/null | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | tail -1)
 [ "$VER" = "v1.9.0" ] && ok "zenoh bridge $VER" || bad "zenoh bridge is '${VER:-missing}', need v1.9.0" "docs/setup_and_launch.md, section 2.3"
-ros2 pkg prefix mavros >/dev/null 2>&1 && ok "MAVROS installed" || bad "MAVROS not found" "sudo apt install ros-humble-mavros ros-humble-mavros-extras"
+MAVROS_LIB="$(ros2 pkg prefix mavros 2>/dev/null)/lib"
+if [ ! -x "$MAVROS_LIB/mavros/mavros_node" ]; then
+    bad "MAVROS not found" "sudo apt install ros-humble-mavros ros-humble-mavros-extras"
+else
+    MISSING=$(ldd "$MAVROS_LIB/mavros/mavros_node" "$MAVROS_LIB"/libmavros*.so 2>/dev/null | awk '/not found/{print $1}' | sort -u | tr '\n' ' ')
+    [ -z "$MISSING" ] && ok "MAVROS installed, all its libraries found" || bad "MAVROS cannot start, missing: $MISSING" "outdated ROS packages: sudo apt update && sudo apt upgrade"
+fi
 python3 -c "import swarm.drone_api_new, swarm_msgs.msg" 2>/dev/null && ok "swarm and swarm_msgs built" || bad "swarm / swarm_msgs not importable" "colcon build --symlink-install --packages-up-to swarm, then open a new terminal"
 id -nG | grep -qwE 'dialout|root' && ok "serial port permission" || bad "user is not in the dialout group" "sudo usermod -aG dialout \$USER, then log in again"
 if ls /dev/ttyACM* >/dev/null 2>&1; then ok "flight controller port: $(ls /dev/ttyACM* | tr '\n' ' ')"; else note "no /dev/ttyACM*: flight controller not connected or not powered"; fi

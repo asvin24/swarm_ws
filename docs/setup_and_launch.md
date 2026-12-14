@@ -454,6 +454,7 @@ Two limits to know about:
 
 | Problem | Fix |
 |---|---|
+| MAVROS dies with `error while loading shared libraries` | Some ROS packages are older than MAVROS. `sudo apt update && sudo apt upgrade`, then launch again |
 | `Permission denied: /dev/ttyACM0` | Join the `dialout` group ([2.2](#22-hardware-mode-and-serial-port)), then log in again |
 | Time-sync or stale-transform errors | `echo $SWARM_REAL_HW` must print `1` |
 | `swarm.yaml has no valid real: datum` | Set the datum ([3](#3-configuration-swarmyaml)) and rebuild |
