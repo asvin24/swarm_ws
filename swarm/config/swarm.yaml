@@ -1,5 +1,5 @@
 swarm:
-  num_drones: 3          # default swarm size (launch files: num_drones:=N overrides)
+  num_drones: 2          # default swarm size (launch files: num_drones:=N overrides)
   y_spacing: 2.0         # sim only: metres between spawned drones along y
 
 # Real hardware: the Wi-Fi link between the Pis (used by real.launch.py).
@@ -7,9 +7,8 @@ swarm:
 network:
   port: 7447             # TCP port of the zenoh bridge
   drones:                # drone id: its IP on the phone hotspot
-    0: SET_ME            # e.g. 192.168.43.101
-    1: SET_ME
-    2: SET_ME
+    0: 10.128.148.228    # hotspots can hand out new IPs: run scripts/check_ready.sh on each Pi
+    1: 10.128.148.99
 
 # Real hardware: shared GPS reference point = origin (0, 0) of the common world frame.
 # Any fixed point near the launch site; the SAME on every drone. Used when SWARM_REAL_HW=1.

@@ -41,7 +41,7 @@ The safety pilot can take control at any time, and the script then stops sending
 - [ ] `datum` in `swarm.yaml` is set for this site, on every drone, and rebuilt
 - [ ] Drones placed as the mission needs. `rectangle.py`: measure the spacing with a tape
 - [ ] Area clear, and one safety pilot ready for each drone
-- [ ] All machines on the hotspot, and every drone answers `ping`
+- [ ] All machines on the hotspot, and `swarm/scripts/check_ready.sh <drone id>` says `READY` on every Pi
 
 Each pilot's transmitter:
 

@@ -16,6 +16,7 @@ Everything needed to install the project, start it and fix it when it does not s
    - [2.2 Hardware mode and serial port](#22-hardware-mode-and-serial-port)
    - [2.3 Install the zenoh bridge](#23-install-the-zenoh-bridge)
    - [2.4 Set up the network](#24-set-up-the-network)
+   - [2.5 Check that a Pi is ready](#25-check-that-a-pi-is-ready)
 3. [Configuration: `swarm.yaml`](#3-configuration-swarmyaml)
 4. [Launching the simulation](#4-launching-the-simulation)
    - [4.1 Arguments](#41-arguments)
@@ -218,6 +219,16 @@ Each Pi keeps its own ROS 2 traffic to itself. Only the `/swarm/*` topics cross 
    *Laptop using Docker:* run the script on the **host** (the container must use `--net=host`), and add `export ROS_LOCALHOST_ONLY=1` to `~/.bashrc` inside the container.
 2. **Connect all machines to the same phone hotspot** and `ping` each one from another. If ping fails, the phone is isolating its clients and cannot be used for this setup.
 3. **Fill in the drone IPs and the GPS datum** in [`swarm.yaml`](#3-configuration-swarmyaml), rebuild, and copy the same file to every machine.
+
+### 2.5 Check that a Pi is ready
+
+In a new terminal on each Pi, with its own drone id:
+
+```bash
+~/ardupilot_ws/src/swarm_ws/swarm/scripts/check_ready.sh 0
+```
+
+It changes nothing. It checks the installation, the network settings, `swarm.yaml` and whether the other drones can be reached, and says how to fix what is wrong. Run it again at the field, because a hotspot can hand out new IPs.
 
 ---
 
