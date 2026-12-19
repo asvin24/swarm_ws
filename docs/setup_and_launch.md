@@ -22,6 +22,7 @@ Everything needed to install the project, start it and fix it when it does not s
    - [4.1 Arguments](#41-arguments)
    - [4.2 Shared mode](#42-shared-mode)
    - [4.3 Isolated mode](#43-isolated-mode)
+   - [4.4 Simulated depth camera](#44-simulated-depth-camera)
 5. [Launching on real drones](#5-launching-on-real-drones)
    - [5.1 Arguments](#51-arguments)
    - [5.2 Checks before the bridge starts](#52-checks-before-the-bridge-starts)
@@ -281,6 +282,10 @@ This starts Gazebo and, for each drone, one SITL flight controller, MAVROS and a
 | `num_drones` | `1` | Number of drones: `drone0`, `drone1`, … |
 | `y_spacing` | `2.0` (from `swarm.yaml`) | Metres between spawned drones, along +y (North) |
 | `isolated` | `false` | `true` gives each drone its own separate ROS network. See [4.3](#43-isolated-mode) |
+| `camera` | `false` | `true` adds a simulated RealSense D435i. See [4.4](#44-simulated-depth-camera) |
+| `camera_pitch` | `0.0` | Camera tilt in degrees; positive looks down |
+| `lidar` | `true` | `false` removes the 2D LiDAR. The exploration scripts need it |
+| `gimbal` | `true` | `false` removes the gimbal camera |
 
 <details>
 <summary>What is started for each drone (ports and names)</summary>
@@ -293,6 +298,8 @@ This starts Gazebo and, for each drone, one SITL flight controller, MAVROS and a
 | Gazebo FDM port | `9002 + 10i` |
 | MAVROS topics | `/drone<i>/mavros/...` |
 | LiDAR topic | `/drone<i>/scan` |
+| Downward rangefinder topic | `/drone<i>/rangefinder` |
+| D435i topics (`camera:=true`) | `/drone<i>/camera/...` |
 
 The spacing used is written to `/tmp/swarm_sim_layout.json`. The decentralised missions read it, so they always agree with Gazebo on where each drone started.
 
@@ -334,6 +341,28 @@ ROS_DOMAIN_ID=10 ros2 topic list | grep drone1    # only /swarm/drone1/... topic
 ```
 
 The bridge configs are written to `/tmp/swarm_sim_bridge_*.json5` if you want to inspect them.
+
+### 4.4 Simulated depth camera
+
+```bash
+ros2 launch swarm sim.launch.py camera:=true gimbal:=false
+```
+
+This needs an up-to-date `swarm_sim` branch of `ardupilot_gazebo`. Turning the gimbal off leaves more computing power for the D435i. All topics are under `/drone<i>/camera/`:
+
+| Topic | Content | Rate (simulated time) |
+|---|---|---|
+| `infra1/image_rect_raw`, `infra2/image_rect_raw` | Left and right infrared images, 640 × 360, 50 mm apart | 30 Hz |
+| `depth/image_rect_raw` | Depth in **metres** (`32FC1`), 0.3 to 10 m | 30 Hz |
+| `color/image_raw` | Colour image, 640 × 360 | 30 Hz |
+| `<sensor>/camera_info` | Calibration of each of the four | 30 Hz |
+| `imu` | The camera's own IMU, in frame `drone<i>/d435i_link` (x forward, y left, z up) | 200 Hz |
+
+The launch file also publishes the fixed frames from `drone<i>/base_link` to the camera. If you move the camera in `model.sdf.xacro`, change `D435I_XYZ` in `sim.launch.py` as well.
+
+**Differences from the real camera:** simulated depth has no noise and no holes on plain walls, and the IMU noise values are estimates. The real driver usually publishes depth as 16-bit millimetres, not metres.
+
+**Rangefinder:** every simulated drone has one. Its readings also go to ArduPilot as `rng_1`. To use them there, set `RNGFND1_TYPE` to `100` and `RNGFND1_ORIENT` to `25`.
 
 ---
 
@@ -436,6 +465,8 @@ Two limits to know about:
 |---|---|
 | Frozen simulation or duplicate drones | Old processes are still running: `./swarm/scripts/stop.bash --sim --force`, then relaunch |
 | Many service timeouts, `RTT too high for timesync`, or lost heartbeats | The PC is overloaded. Use 2 drones, close other programs and start RViz only after takeoff. Gazebo's real-time factor (bottom right) should be near 1.0 |
+| Simulation slow even with one drone | Gazebo may be drawing on the CPU. Run `grep GL_RENDERER ~/.gz/rendering/ogre2.log`: `llvmpipe` means the graphics card is not being used |
+| No `/drone0/camera/...` topics | Launch with `camera:=true`, and update `ardupilot_gazebo` (branch `swarm_sim`) |
 | `isolated:=true needs zenoh-bridge-ros2dds` | [Install the bridge](#23-install-the-zenoh-bridge) |
 | `this terminal uses ROS_DOMAIN_ID=...` | Isolated mode needs domains 10 and up for the drones. Run `unset ROS_DOMAIN_ID` and relaunch |
 | Drone sinks in LOITER after an override test | SITL's throttle fell back to low. While testing LOITER, keep channel 3 at 1500 |

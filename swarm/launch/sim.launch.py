@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import shutil
 
@@ -31,6 +32,49 @@ BRIDGE_PORT_BASE = 7447   # drone i's zenoh bridge listens on 7447 + i
 GROUND_PORT = 7446        # the "laptop" bridge (dashboard side)
 BRIDGE_EXE = 'zenoh-bridge-ros2dds'
 SIM_LAYOUT_FILE = '/tmp/swarm_sim_layout.json'   # read by drone_api_new.run_mission() to place each drone
+
+# Where the simulated D435i sits on the drone. Must match d435i_link in the drone's model.sdf.xacro.
+D435I_XYZ = (0.13, 0.0, -0.02)
+# Sideways offset (+y = left) of each image sensor from the centre of the camera
+D435I_IMAGERS = {'infra1': 0.0175, 'infra2': -0.0325, 'depth': 0.0175, 'color': 0.0325}
+
+
+def camera_nodes(drone_name: str, pitch_deg: float, env: dict) -> list:
+    """ROS side of one drone's simulated D435i: image/IMU bridge and camera frames."""
+    cam = f'/{drone_name}/camera'
+    image, info = 'sensor_msgs/msg/Image[gz.msgs.Image', 'sensor_msgs/msg/CameraInfo[gz.msgs.CameraInfo'
+    topics = [f'{cam}/imu@sensor_msgs/msg/Imu[gz.msgs.IMU']
+    for sensor in D435I_IMAGERS:
+        raw = 'image_raw' if sensor == 'color' else 'image_rect_raw'
+        topics += [f'{cam}/{sensor}/{raw}@{image}', f'{cam}/{sensor}/camera_info@{info}']
+    nodes = [Node(
+        package='ros_gz_bridge',
+        executable='parameter_bridge',
+        name=f'{drone_name}_camera_bridge',
+        arguments=topics,
+        output='screen',
+        additional_env=env,
+    )]
+
+    def static_tf(name, xyz, rpy, parent, child):
+        args = []
+        for flag, value in zip(('--x', '--y', '--z', '--roll', '--pitch', '--yaw'), (*xyz, *rpy)):
+            args += [flag, str(value)]
+        return Node(
+            package='tf2_ros',
+            executable='static_transform_publisher',
+            name=f'{drone_name}_{name}_tf',
+            arguments=args + ['--frame-id', f'{drone_name}/{parent}', '--child-frame-id', f'{drone_name}/{child}'],
+            parameters=[{'use_sim_time': True}],
+            additional_env=env,
+        )
+
+    nodes.append(static_tf('base_to_d435i', D435I_XYZ, (0.0, math.radians(pitch_deg), 0.0), 'base_link', 'd435i_link'))
+    for sensor, y in D435I_IMAGERS.items():
+        # Optical frame: z out of the lens, x right, y down
+        nodes.append(static_tf(f'd435i_to_{sensor}', (0.0, y, 0.0), (-math.pi / 2, 0.0, -math.pi / 2),
+                               'd435i_link', f'camera_{sensor}_optical_frame'))
+    return nodes
 
 
 def resolve_spacing(context, config_path: str) -> float:
@@ -79,6 +123,12 @@ def launch_setup(context, *args, **kwargs):
 
     isolated = LaunchConfiguration('isolated').perform(context).strip().lower() == 'true'
     num_drones = int(LaunchConfiguration('num_drones').perform(context))
+
+    def is_on(arg):
+        return LaunchConfiguration(arg).perform(context).strip().lower() == 'true'
+
+    camera, lidar, gimbal = is_on('camera'), is_on('lidar'), is_on('gimbal')
+    camera_pitch = float(LaunchConfiguration('camera_pitch').perform(context))
     if isolated and shutil.which(BRIDGE_EXE) is None:
         raise RuntimeError(f'isolated:=true needs {BRIDGE_EXE} (see docs/setup_and_launch.md, section 2.3)')
     ground_domain = int(os.environ.get('ROS_DOMAIN_ID', '0') or 0)
@@ -129,7 +179,9 @@ def launch_setup(context, *args, **kwargs):
         mavlink_port = str(14550 + (i * 10))
         y_pos = str(i * spacing)
 
-        drone_xml = Command(['xacro ', xacro_path, ' name:=', drone_name, ' fdm_port_in:=', fdm_port])
+        drone_xml = Command(['xacro ', xacro_path, ' name:=', drone_name, ' fdm_port_in:=', fdm_port,
+                             f' d435i:={str(camera).lower()}', f' d435i_pitch_deg:={camera_pitch}',
+                             f' lidar:={str(lidar).lower()}', f' gimbal:={str(gimbal).lower()}'])
         entities.append(
             Node(
                 package='ros_gz_sim',
@@ -167,8 +219,9 @@ def launch_setup(context, *args, **kwargs):
             Node(
                 package='ros_gz_bridge',
                 executable='parameter_bridge',
-                name=f'{drone_name}_lidar_bridge',
-                arguments=[f'/{drone_name}/scan@sensor_msgs/msg/LaserScan[gz.msgs.LaserScan'],
+                name=f'{drone_name}_lidar_bridge',   # 2D LiDAR and downward rangefinder
+                arguments=[f'/{drone_name}/scan@sensor_msgs/msg/LaserScan[gz.msgs.LaserScan',
+                           f'/{drone_name}/rangefinder@sensor_msgs/msg/LaserScan[gz.msgs.LaserScan'],
                 output='screen',
                 additional_env=env_for(i),
             )
@@ -183,6 +236,9 @@ def launch_setup(context, *args, **kwargs):
                 additional_env=env_for(i),
             )
         )
+
+        if camera:
+            entities += camera_nodes(drone_name, camera_pitch, env_for(i))
 
         if isolated:
             # Everything a real Pi has on its own: sim clock, map frame, and a bridge to the others.
@@ -235,6 +291,13 @@ def generate_launch_description():
         DeclareLaunchArgument('y_spacing', default_value='', description='Meters between drones along Y-axis'),
         DeclareLaunchArgument('isolated', default_value='false',
                               description='true: one ROS domain per drone + zenoh bridges, like separate Pis'),
+        DeclareLaunchArgument('camera', default_value='false',
+                              description='true: add the simulated RealSense D435i and its ROS topics'),
+        DeclareLaunchArgument('camera_pitch', default_value='0.0',
+                              description='D435i tilt in degrees, positive = looking down'),
+        DeclareLaunchArgument('lidar', default_value='true',
+                              description='false: remove the 2D LiDAR (the exploration scripts need it)'),
+        DeclareLaunchArgument('gimbal', default_value='true', description='false: remove the gimbal camera'),
         SetEnvironmentVariable(name='GZ_SIM_RESOURCE_PATH', value=gz_path),
         OpaqueFunction(function=launch_setup),
     ])
